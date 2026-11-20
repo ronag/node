@@ -18,6 +18,7 @@ on:
   push:
     branches:
       - main
+      - libuv-1.53-ci
       - canary
       - v[0-9]+.x-staging
       - v[0-9]+.x

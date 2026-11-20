@@ -1,0 +1,175 @@
+# Temporary validation for the libuv 1.53.0 update. Not part of the PR.
+name: libuv 1.53 check
+
+on:
+  push:
+    branches:
+      - libuv-1.53-ci
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: '3.15'
+  FLAKY_TESTS: keep_retrying
+  RUSTC_VERSION: '1.88'
+
+jobs:
+  glibc-2-28:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    container:
+      image: rockylinux:8
+    steps:
+      - name: Install toolchain
+        run: |
+          set -eux
+          dnf -y install gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ \
+            gcc-toolset-14-binutils gcc-toolset-14-libatomic-devel \
+            python3.12 make cmake git which procps-ng findutils diffutils \
+            xz tar gzip hostname glibc-langpack-en
+          ldd --version | head -1
+          cat /etc/os-release | head -2
+          useradd -m builder
+          mkdir -p /home/builder/bin
+          ln -s /usr/bin/python3.12 /home/builder/bin/python3
+          ln -s /usr/bin/python3.12 /home/builder/bin/python
+          chown -R builder /home/builder
+      - name: Fetch sources
+        run: |
+          runuser -u builder -- bash -exc '
+            export HOME=/home/builder
+            cd ~ && git init -q node && cd node
+            git fetch -q --depth 4 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            git checkout -q FETCH_HEAD
+            git log --oneline -4
+          '
+      - name: libuv tests with and without the glibc < 2.29 fix
+        run: |
+          runuser -u builder -- bash -ec '
+            export HOME=/home/builder
+            source /opt/rh/gcc-toolset-14/enable
+            export PATH="$HOME/bin:$PATH"
+            cd ~/node
+            cp -a deps/uv ~/uv-unfixed-src
+            # HEAD is the CI commit, HEAD~1 the fix, HEAD~2 the tree without it.
+            git show HEAD~2:deps/uv/src/unix/process.c > ~/uv-unfixed-src/src/unix/process.c
+            ! diff -u ~/uv-unfixed-src/src/unix/process.c deps/uv/src/unix/process.c
+            for v in fixed unfixed; do
+              src=deps/uv; [ $v = unfixed ] && src=$HOME/uv-unfixed-src
+              cmake -S "$src" -B ~/uv-$v -DLIBUV_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release > ~/uv-$v.cfg.log
+              cmake --build ~/uv-$v -j4 --target uv_run_tests_a > ~/uv-$v.build.log 2>&1 || { tail -50 ~/uv-$v.build.log; exit 1; }
+            done
+            rc_fixed=0; (cd ~/uv-fixed && ./uv_run_tests_a spawn_inherit_fd_cloexec) || rc_fixed=$?
+            rc_unfixed=0; (cd ~/uv-unfixed && ./uv_run_tests_a spawn_inherit_fd_cloexec) || rc_unfixed=$?
+            echo "spawn_inherit_fd_cloexec: fixed rc=$rc_fixed unfixed rc=$rc_unfixed"
+            for v in fixed unfixed; do
+              (cd ~/uv-$v && timeout 1200 ./uv_run_tests_a > ~/uv-$v.tap 2>&1) || true
+              echo "== $v: $(grep -c "^ok" ~/uv-$v.tap) ok, $(grep -c "^not ok" ~/uv-$v.tap) not ok"
+              grep "^not ok" ~/uv-$v.tap | sed "s/^not ok [0-9]* - //" | sort > ~/uv-$v.failed
+              cat ~/uv-$v.failed
+            done
+            echo "== failing set difference (fixed vs unfixed)"
+            diff ~/uv-fixed.failed ~/uv-unfixed.failed || true
+            [ "$rc_fixed" = 0 ] && [ "$rc_unfixed" != 0 ]
+          '
+      - name: Build Node.js
+        run: |
+          runuser -u builder -- bash -ec '
+            export HOME=/home/builder
+            source /opt/rh/gcc-toolset-14/enable
+            export PATH="$HOME/bin:$PATH" CC=gcc CXX=g++
+            cd ~/node
+            gcc --version | head -1
+            make build-ci -j4 PYTHON=python3.12 > ~/build.log 2>&1 || { tail -200 ~/build.log; exit 1; }
+            tail -5 ~/build.log
+            out/Release/node -p "process.versions.uv + \" glibc \" + process.report.getReport().header.glibcVersionRuntime"
+          '
+      - name: Inherited stdio reaches the child
+        run: |
+          runuser -u builder -- bash -ec '
+            export HOME=/home/builder
+            cd ~/node
+            out/Release/node -e "
+              const { spawnSync } = require(\"child_process\");
+              const r = spawnSync(\"sh\", [\"-c\", \"echo child-stdout-ok\"], { stdio: \"inherit\" });
+              console.log(\"child status\", r.status);
+              process.exit(r.status === 0 ? 0 : 1);
+            "
+          '
+      - name: Test Node.js
+        run: |
+          runuser -u builder -- bash -ec '
+            export HOME=/home/builder
+            source /opt/rh/gcc-toolset-14/enable
+            export PATH="$HOME/bin:$PATH" CC=gcc CXX=g++
+            cd ~/node
+            rc=0
+            make test-ci -j4 PYTHON=python3.12 FLAKY_TESTS=dontcare > ~/test.log 2>&1 || rc=$?
+            tail -40 ~/test.log
+            echo "== test-ci rc=$rc; $(grep -c "^ok" test.tap) ok, $(grep -c "^not ok" test.tap) not ok"
+            grep -A40 "^not ok" test.tap | head -400 || true
+            exit $rc
+          '
+      - name: Without the fix the child loses inherited stdio
+        if: always()
+        run: |
+          runuser -u builder -- bash -ec '
+            export HOME=/home/builder
+            source /opt/rh/gcc-toolset-14/enable
+            export PATH="$HOME/bin:$PATH" CC=gcc CXX=g++
+            cd ~/node
+            [ -x out/Release/node ] || exit 0
+            git show HEAD~2:deps/uv/src/unix/process.c > deps/uv/src/unix/process.c
+            make -j4 PYTHON=python3.12 > ~/rebuild.log 2>&1 || { tail -50 ~/rebuild.log; exit 1; }
+            rc=0
+            out/Release/node -e "
+              const { spawnSync } = require(\"child_process\");
+              const r = spawnSync(\"sh\", [\"-c\", \"echo child-stdout-ok\"], { stdio: \"inherit\" });
+              console.log(\"child status\", r.status);
+              process.exit(r.status === 0 ? 0 : 1);
+            " || rc=$?
+            if [ $rc != 0 ]; then echo "REPRODUCED: without the fix the child cannot write to inherited stdout"; else echo "NOT REPRODUCED"; fi
+            [ $rc != 0 ]
+          '
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: candidate
+            ref: ''
+          - name: main
+            ref: 5884b8e766f486fcf92202e0c31f7a80204ce61c
+    name: windows (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          allow-prereleases: true
+      - name: Install deps
+        run: choco install nasm
+      - name: Install Rust ${{ env.RUSTC_VERSION }}
+        run: |
+          rustup override set "$Env:RUSTC_VERSION"
+          rustup --version
+      - name: Build
+        run: ./vcbuild.bat clang-cl v8temporal
+        env:
+          config_flags: -Gmsvs_error_on_missing_sources=1
+      - name: Version
+        run: ./out/Release/node.exe -p "process.versions.uv"
+      - name: Test
+        run: ./vcbuild.bat noprojgen nobuild test-ci-js
