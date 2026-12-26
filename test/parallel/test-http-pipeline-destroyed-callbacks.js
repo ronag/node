@@ -57,12 +57,20 @@ const server = http.createServer(common.mustCall((req, res) => {
 
 server.listen(0, common.mustCall(() => {
   const client = net.connect({ port: server.address().port, allowHalfOpen: true });
+  server.once('connection', common.mustCall((socket) => {
+    const guard = setTimeout(common.mustNotCall('socket did not close'), common.platformTimeout(5000));
+    socket.once('close', common.mustCall(() => {
+      clearTimeout(guard);
+      client.destroy();
+    }));
+  }));
   let received = '';
   client.setEncoding('latin1');
   client.on('data', (data) => { received += data; });
   client.on('end', common.mustCall(() => {
     assert.strictEqual(received.slice(received.indexOf('\r\n\r\n') + 4), body);
-    client.end('x');
+    // Finish the upload but withhold FIN. The server must bound the drain.
+    client.write('x');
   }));
   client.on('close', common.mustCall(() => server.close()));
   client.write(
