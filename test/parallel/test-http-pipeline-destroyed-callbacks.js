@@ -100,3 +100,35 @@ server.listen(0, common.mustCall(() => {
     );
   }));
 }
+
+// An upgrade also detaches the parser. Drain unread bytes, deliver the whole
+// first response and close requests left behind after the socket closes.
+{
+  let pending;
+  const server = http.createServer(common.mustCall((req, res) => {
+    if (req.url === '/1') {
+      pending = res;
+    } else {
+      req.on('close', common.mustCall());
+      res.destroy();
+    }
+  }, 2));
+  server.on('upgrade', common.mustCall(() => pending.end(body)));
+  server.listen(0, common.mustCall(() => {
+    const client = net.connect({ port: server.address().port, allowHalfOpen: true });
+    let received = '';
+    client.setEncoding('latin1');
+    client.on('data', (data) => { received += data; });
+    client.on('end', common.mustCall(() => {
+      assert.strictEqual(received.slice(received.indexOf('\r\n\r\n') + 4), body);
+      client.end();
+    }));
+    client.on('close', common.mustCall(() => server.close()));
+    client.write(
+      'GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+      'GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+      'GET /3 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n' +
+      body,
+    );
+  }));
+}
