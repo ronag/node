@@ -71,3 +71,32 @@ server.listen(0, common.mustCall(() => {
     'POST /3 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx',
   );
 }));
+
+// A pipelined CONNECT can detach the HTTP parser before the first response
+// finishes. A later queued response must still be aborted.
+{
+  let pending;
+  const server = http.createServer(common.mustCall((req, res) => {
+    if (req.url === '/1') {
+      pending = res;
+    } else if (req.url === '/2') {
+      res.destroy(new Error('aborted'));
+    } else {
+      res.end('third', common.mustCall((err) => {
+        assert.strictEqual(err.code, 'ECONNRESET');
+      }));
+    }
+  }, 3));
+  server.on('connect', common.mustCall(() => pending.end('first')));
+  server.listen(0, common.mustCall(() => {
+    const client = net.connect(server.address().port);
+    client.resume();
+    client.on('close', common.mustCall(() => server.close()));
+    client.write(
+      'GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+      'GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+      'GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+      'CONNECT localhost:80 HTTP/1.1\r\nHost: localhost\r\n\r\n',
+    );
+  }));
+}
