@@ -14,8 +14,7 @@ const opts = { maxOutputLength: input.length };
 Object.defineProperty(opts, 'dictionary', { value: dictionary });
 assert.deepStrictEqual(zlib.inflateSync(compressed, opts), input);
 
-const info = Object.create(null);
-info.maxOutputLength = input.length;
+const info = { __proto__: null, maxOutputLength: input.length };
 Object.defineProperty(info, 'info', { value: true });
 const { buffer, engine } = zlib.inflateSync(zlib.deflateSync(input), info);
 assert.deepStrictEqual(buffer, input);
